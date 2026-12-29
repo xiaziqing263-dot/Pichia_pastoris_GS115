@@ -5,6 +5,7 @@
 **无需 MATLAB**。
 
 > 配套文档：`STRAIN_ENGINEERING.md` — GH11 木聚糖酶分泌表达菌株改造方案（限速代谢物分析结论、候选靶点与诊断验证路径）。
+> 外源蛋白分泌通路分析用 `heterologous_protein.py`（见 §4.9）。
 
 ---
 
@@ -251,6 +252,78 @@ python3 analyze_model.py shadow --no-compare         # 只按 --carbon-source/--
 3. **只给线索，不给幅度**：基础 GEM 不受酶容量约束，过表达不改变最优解；要预测幅度需 ecGEM。
 
 完整解读与对应靶点见 `STRAIN_ENGINEERING.md` 第 2.4 / 4 节。
+
+---
+
+### 4.9 `heterologous_protein.py` — 外源蛋白分泌通路分析
+
+独立脚本（不在 `analyze_model.py` 里）。**做外源蛋白必须用 `ihGlycopastoris.xml`**，
+`iLC915.xml` 没有任何外源蛋白反应（脚本会拒绝并提示）。
+
+**子命令 1：`builtin` — 内置 6 个模型蛋白的 3 种分泌出口**
+
+```bash
+python3 heterologous_protein.py builtin --carbon-source methanol --uptake 3
+python3 heterologous_protein.py builtin --carbon-source glycerol --uptake 3.5 --medium complex
+```
+
+真实输出（甲醇 q=3，最小培养基，节选）：
+
+```
+蛋白          出口             v_max(mmol/gDW/h)   mg/gDW/h    g/g 碳源
+Alb-Redhill 未糖基化                     0.00068       47.1     0.490
+Alb-Redhill (GlcNAc)2Man9             0.00066       46.1     0.480
+Alb-Redhill 复合型糖链                    0.00066       45.9     0.478
+            [610 aa, 69.55 kDa]
+INF         未糖基化                     0.00213       47.6     0.496
+...
+```
+
+内置 6 个蛋白（Alb-Redhill / INF / hIL4 / chy / epo / PGHS）各 3 条出口：
+`未糖基化`、`(GlcNAc)2Man9`（高甘露糖型）、`复合型糖链`（人源化 (GlcNAc)4Man3Gal2Sial2）。
+甲醇 q=3 下全部可通（v = 0.0006–0.0027 mmol/gDW/h），**通路本身没有断点**。
+
+**子命令 2：`add` — 按序列添加自定义蛋白（如 GH11 木聚糖酶）**
+
+```bash
+python3 heterologous_protein.py add --name XynA --fasta xynA.fasta \
+        --carbon-source methanol --uptake 3
+python3 heterologous_protein.py add --name XynA --sequence MKVSAV... --glyco-sites 2
+```
+
+自动新增 4~5 个反应（ID 前缀 `HET_<NAME>_`，幂等可重跑）：
+
+| 反应 | 化学计量 | 说明 |
+|---|---|---|
+| `HET_*_syn` | 氨基酸(按序列计数) + 4n ATP → 蛋白_c + 4n ADP + Pi | 照内置 `r2001`；4 ATP/残基 |
+| `HET_*_er_transport` | 蛋白_c ⇌ 蛋白_er | 胞质 → ER |
+| `HET_*_glycosylation` | 蛋白_er + k×m978 → 蛋白_er_gly + k×m859 | 可选，`--glyco-sites k` |
+| `HET_*_secretion` | 蛋白_er(或 _er_gly) → 蛋白_e | 胞外 |
+| `HET_*_exchange` | 蛋白_e → (边界) | 目标函数 |
+
+真实输出（109 aa 占位序列）：
+
+```
+=== 自定义外源蛋白: XynA (methanol q=3.0 mmol/gDW/h, minimal 培养基) ===
+  序列: 109 aa | 多肽链分子量: 9.76 kDa | 合成 ATP 成本: 436 ATP/分子 (4.0 ATP/残基)
+  最大分泌通量: 0.00564 mmol/gDW/h = 55.1 mg/gDW/h, 对methanol得率 0.573 g/g
+  通路各步通量: syn=0.00564 | transport=0.00564 | secretion=0.00564 | exchange=0.00564
+  通路判定: 已跑通 (合成→ER转位→分泌→出口 全部携带通量)
+```
+
+**怎么读（必读）**
+
+1. **单位换算**：`mg/gDW/h = v × 多肽链分子量`（分子量由合成反应的氨基酸组成从名字里的分子式算出，未扣糖链）；
+   `g/g 碳源 = mg/gDW/h ÷ (q × 碳源分子量)`。糖链、信号肽、折叠/ERAD 成本模型没有，属下限。
+2. **得率是理论上限**：模型 NGAME=0、GAM 仅 20.7 → 甲醇 q=3 下所有蛋白得率都落在 0.46–0.50 g/g，
+   这是网络化学计量上限，**不是发酵预测值**；要谈改造幅度需先校准 NGAME/GAM，或走 ecGEM。
+3. **合成反应必须释放 ADP**：照 `r2001` 写成 `ATP → ADP + Pi`。只写耗 ATP 不写 ADP 会让腺苷酸池失衡，
+   通量被压到约 1/50（实测 0.0010 vs 0.0056 mmol/gDW/h），脚本已按正确写法实现。
+4. **判"跑通"**：`exchange` 目标 optimal 且 >0，且新增反应每步通量都 >0（脚本会打印判定）。
+5. **`r1166 Drain of Protein` 与它们无关**：通用蛋白汇上游 `r1097` 边界为 (0,0)，永远为 0；
+   要启用得把 `r1097` 放开（放开后 max r1166 = 0.13），但它不是重组蛋白出口，别混用。
+6. **`--glyco-sites` 是简化**：直接 ER 糖基化后分泌（不通高尔基体修剪）；N-糖基化位点数请自己按 `N-X-S/T` 数。
+   ER 的 UDP-GlcNAc 转运缺口（m849）仍存在，做糖型改造分析时留意。
 
 ---
 
